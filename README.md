@@ -360,7 +360,7 @@ The telemetry system respects all standard OpenTelemetry environment variables:
 
 #### Custom TracerProvider
 
-You may be using the xAI SDK within an application that is already using OpenTelemetry. In this case, you can provide/re-use your own TracerProvider for the xAI SDK to make use of.
+You may be using the xAI SDK within an application that is already using OpenTelemetry. In this case, you can provide/re-use your own TracerProvider for the xAI SDK to make use of. The global tracer provider is left unchanged.
 
 ```python
 from opentelemetry.sdk.trace import TracerProvider

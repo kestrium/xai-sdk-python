@@ -8,6 +8,9 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExport
 
 from xai_sdk.__about__ import __version__ as xai_sdk_version
 
+# The provider passed to `Telemetry(provider=...)`, or None to use the global OpenTelemetry provider.
+_custom_provider: Optional[TracerProvider] = None
+
 
 class Telemetry:
     """Telemetry configuration and tracing setup for the xAI SDK.
@@ -84,7 +87,7 @@ class Telemetry:
         custom_resource = Resource.create({"service.name": "my-app"})
         custom_provider = TracerProvider(resource=custom_resource)
 
-        # Use custom provider (won't set as global tracer provider)
+        # Use custom provider for the SDK's spans (won't set as global tracer provider)
         telemetry = Telemetry(provider=custom_provider)
         telemetry.setup_otlp_exporter()
         ```
@@ -95,13 +98,17 @@ class Telemetry:
 
         If no provider is given, creates a new TracerProvider with xAI SDK service metadata
         and sets it as the global OpenTelemetry tracer provider. If a provider is provided,
-        uses it directly without modifying global state.
+        the SDK creates its spans with it and leaves the global tracer provider unchanged.
 
         Args:
             provider: Optional TracerProvider instance. If None, a new provider will be
                 created automatically with appropriate service name and version metadata,
-                and set as the global tracer provider for the process.
+                and set as the global tracer provider for the process. A provided one applies
+                to every client in the process, including clients that already exist. If several
+                Telemetry instances are created, the last one decides.
         """
+        global _custom_provider  # noqa: PLW0603
+        _custom_provider = provider
         self.provider = provider or self._setup_provider()
 
     def _setup_provider(self) -> TracerProvider:
@@ -179,15 +186,40 @@ class Telemetry:
         self.provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter(**kwargs)))
 
 
+class _SdkTracer(otel_trace.Tracer):
+    """Tracer that looks up the provider each time it starts a span.
+
+    The SDK's modules create their tracers on import, before a `Telemetry` instance can exist.
+    """
+
+    def __init__(self, name: str):
+        self._name = name
+        self._global_tracer = otel_trace.get_tracer(name)
+
+    def _tracer(self) -> otel_trace.Tracer:
+        if _custom_provider is None:
+            return self._global_tracer
+        return _custom_provider.get_tracer(self._name)
+
+    def start_span(self, *args, **kwargs) -> otel_trace.Span:
+        return self._tracer().start_span(*args, **kwargs)
+
+    def start_as_current_span(self, *args, **kwargs):
+        return self._tracer().start_as_current_span(*args, **kwargs)
+
+
 def get_tracer(name: str) -> otel_trace.Tracer:
     """Get an OpenTelemetry tracer for the given name.
+
+    The tracer uses the provider passed to `Telemetry(provider=...)` if there is one, and the global
+    tracer provider otherwise.
 
     If the XAI_SDK_DISABLE_TRACING environment variable is set to "1" or "true", returns a NoOpTracer.
     This allows you to selectively disable xAI SDK related tracing.
     """
     if os.getenv("XAI_SDK_DISABLE_TRACING", "0").lower() in ["1", "true"]:
         return otel_trace.NoOpTracer()
-    return otel_trace.get_tracer(name)
+    return _SdkTracer(name)
 
 
 def should_disable_sensitive_attributes() -> bool:
