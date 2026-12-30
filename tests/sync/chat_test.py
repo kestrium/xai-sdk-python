@@ -1,4 +1,7 @@
+import contextvars
 import json
+import logging
+from collections.abc import Generator
 from datetime import datetime, timezone
 from typing import Sequence, Union
 from unittest import mock
@@ -6,7 +9,11 @@ from unittest import mock
 import grpc
 import pytest
 from google.protobuf import timestamp_pb2
-from opentelemetry.trace import SpanKind
+from opentelemetry import trace as otel_trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import BaseModel
 
 from xai_sdk import Client
@@ -937,7 +944,7 @@ def test_sample_batch_creates_span_with_correct_attributes(mock_tracer: mock.Mag
 @mock.patch("xai_sdk.sync.chat.tracer")
 def test_stream_creates_span_with_correct_attributes(mock_tracer: mock.MagicMock, client: Client):
     mock_span = mock.MagicMock()
-    mock_tracer.start_as_current_span.return_value.__enter__.return_value = mock_span
+    mock_tracer.start_span.return_value = mock_span
 
     conversation_id = "test-conversation-id"
     chat = client.chat.create(model="grok-3", conversation_id=conversation_id)
@@ -972,7 +979,7 @@ def test_stream_creates_span_with_correct_attributes(mock_tracer: mock.MagicMock
         "gen_ai.request.use_encrypted_content": False,
     }
 
-    mock_tracer.start_as_current_span.assert_called_once_with(
+    mock_tracer.start_span.assert_called_once_with(
         name="chat.stream grok-3",
         kind=SpanKind.CLIENT,
         attributes=expected_request_attributes,
@@ -996,12 +1003,13 @@ def test_stream_creates_span_with_correct_attributes(mock_tracer: mock.MagicMock
         "gen_ai.completion.0.content": final_response.content,
     }
     mock_span.set_attributes.assert_called_once_with(expected_response_attributes)
+    mock_span.end.assert_called_once_with()
 
 
 @mock.patch("xai_sdk.sync.chat.tracer")
 def test_stream_batch_creates_span_with_correct_attributes(mock_tracer: mock.MagicMock, client: Client):
     mock_span = mock.MagicMock()
-    mock_tracer.start_as_current_span.return_value.__enter__.return_value = mock_span
+    mock_tracer.start_span.return_value = mock_span
 
     conversation_id = "test-conversation-id"
     chat = client.chat.create(model="grok-3", conversation_id=conversation_id)
@@ -1038,7 +1046,7 @@ def test_stream_batch_creates_span_with_correct_attributes(mock_tracer: mock.Mag
         "gen_ai.request.use_encrypted_content": False,
     }
 
-    mock_tracer.start_as_current_span.assert_called_once_with(
+    mock_tracer.start_span.assert_called_once_with(
         name="chat.stream_batch grok-3",
         kind=SpanKind.CLIENT,
         attributes=expected_request_attributes,
@@ -1064,6 +1072,158 @@ def test_stream_batch_creates_span_with_correct_attributes(mock_tracer: mock.Mag
         "gen_ai.completion.1.content": final_responses[1].content,
     }
     mock_span.set_attributes.assert_called_once_with(expected_response_attributes)
+    mock_span.end.assert_called_once_with()
+
+
+@pytest.fixture
+def exported_spans():
+    """Routes the sync chat spans to an in-memory exporter, and gives the test a tracer on the same provider."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with mock.patch("xai_sdk.sync.chat.tracer", provider.get_tracer("xai_sdk.sync.chat")):
+        yield exporter, provider.get_tracer("app")
+
+
+def _start_stream(client: Client, method: str):
+    chat = client.chat.create(model="grok-3")
+    chat.append(user("Hello, how are you?"))
+    return chat.stream() if method == "stream" else chat.stream_batch(2)
+
+
+def _stub_yielding(chunks, error=None):
+    def read(_request):
+        yield from chunks
+        if error is not None:
+            raise error
+
+    stub = mock.Mock()
+    stub.GetCompletionChunk.side_effect = read
+    return stub
+
+
+def _text_chunk(content: str) -> chat_pb2.GetChatCompletionChunk:
+    return chat_pb2.GetChatCompletionChunk(
+        outputs=[chat_pb2.CompletionOutputChunk(delta=chat_pb2.Delta(content=content, role=chat_pb2.ROLE_ASSISTANT))]
+    )
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+@pytest.mark.parametrize("method", ["stream", "stream_batch"])
+def test_stream_span_is_not_current_between_chunks(method: str, exported_spans, client: Client):
+    exporter, app_tracer = exported_spans
+
+    with app_tracer.start_as_current_span("request") as request_span:
+        for _ in _start_stream(client, method):
+            assert otel_trace.get_current_span() is request_span
+            with app_tracer.start_as_current_span("handle-chunk"):
+                pass
+        assert otel_trace.get_current_span() is request_span
+
+    spans = exporter.get_finished_spans()
+    stream_span = next(span for span in spans if span.name == f"chat.{method} grok-3")
+    chunk_spans = [span for span in spans if span.name == "handle-chunk"]
+
+    assert stream_span.parent is not None
+    assert stream_span.parent.span_id == request_span.get_span_context().span_id
+    assert stream_span.attributes is not None
+    assert stream_span.attributes["gen_ai.response.id"] == "test-chunk-456"
+    assert len(chunk_spans) > 0
+    for span in chunk_spans:
+        assert span.parent is not None
+        assert span.parent.span_id == request_span.get_span_context().span_id
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+@pytest.mark.parametrize("method", ["stream", "stream_batch"])
+def test_interleaved_streams_leave_no_span_current(method: str, exported_spans, client: Client):
+    exporter, _ = exported_spans
+    first = _start_stream(client, method)
+    second = _start_stream(client, method)
+
+    # Read both streams in turn, then finish them in the order they started.
+    next(first)
+    next(second)
+    for _ in first:
+        pass
+    for _ in second:
+        pass
+
+    assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
+    assert len(exporter.get_finished_spans()) == 2
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+@pytest.mark.parametrize("method", ["stream", "stream_batch"])
+def test_stream_read_across_contexts_ends_span_cleanly(
+    method: str, exported_spans, client: Client, caplog: pytest.LogCaptureFixture
+):
+    exporter, _ = exported_spans
+    stream = _start_stream(client, method)
+    exhausted = object()
+
+    # A thread pool that drives a sync generator runs each step in its own copy of the context.
+    with caplog.at_level(logging.ERROR):
+        while contextvars.copy_context().run(next, stream, exhausted) is not exhausted:
+            pass
+
+    assert "Failed to detach context" not in caplog.text
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+
+
+def test_stream_span_is_current_while_reading_from_server(exported_spans, client: Client):
+    exporter, _ = exported_spans
+    seen = []
+
+    def read(_request):
+        seen.append(otel_trace.get_current_span())
+        yield _text_chunk("Hello")
+        seen.append(otel_trace.get_current_span())
+
+    chat = client.chat.create(model="grok-3")
+    chat.append(user("Hello, how are you?"))
+    with mock.patch.object(chat, "_stub") as stub:
+        stub.GetCompletionChunk.side_effect = read
+        for _ in chat.stream():
+            pass
+
+    (span,) = exporter.get_finished_spans()
+    assert span.context is not None
+    assert len(seen) == 2
+    assert [current.get_span_context().span_id for current in seen] == [span.context.span_id] * 2
+
+
+def test_stream_span_records_error_raised_mid_stream(exported_spans, client: Client):
+    exporter, _ = exported_spans
+    chat = client.chat.create(model="grok-3")
+    chat.append(user("Hello, how are you?"))
+
+    with mock.patch.object(chat, "_stub", _stub_yielding([_text_chunk("Hello")], error=RuntimeError("boom"))):
+        with pytest.raises(RuntimeError, match="boom"):
+            for _ in chat.stream():
+                pass
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "RuntimeError: boom"
+    assert [event.name for event in span.events] == ["exception"]
+    assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
+
+
+def test_stream_closed_early_ends_span(exported_spans, client: Client):
+    exporter, _ = exported_spans
+    stream = _start_stream(client, "stream")
+    assert isinstance(stream, Generator)
+
+    next(stream)
+    assert exporter.get_finished_spans() == ()
+    assert otel_trace.get_current_span() is otel_trace.INVALID_SPAN
+    stream.close()
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.events == ()
 
 
 @mock.patch("xai_sdk.sync.chat.tracer")

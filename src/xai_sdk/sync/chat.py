@@ -2,9 +2,10 @@ import datetime
 import json
 import time
 import warnings
-from typing import Iterator, Optional, Sequence, TypeVar, Union
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional, Sequence, TypeVar, Union
 
-from opentelemetry.trace import SpanKind
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode, use_span
 from pydantic import BaseModel
 
 from ..chat import BaseChat, BaseClient, Chunk, CompactContextResponse, Response
@@ -111,6 +112,40 @@ class Client(BaseClient["Chat"]):
 T = TypeVar("T", bound=BaseModel)
 
 tracer = get_tracer(__name__)
+
+
+@contextmanager
+def _stream_span(name: str, attributes: dict[str, Any]) -> Iterator[Span]:
+    """Starts the span of a streaming call without making it the current span.
+
+    A generator that yields inside `start_as_current_span` leaves its span current in the caller's context
+    between chunks, and can only restore the previous one from the context it started in. The span here is
+    made current by `_chunks_in_span` only while the SDK waits on the server. Like `start_as_current_span`,
+    it records an exception that ends the stream and always ends the span.
+    """
+    span = tracer.start_span(name=name, kind=SpanKind.CLIENT, attributes=attributes)
+    try:
+        yield span
+    except Exception as exc:
+        span.record_exception(exc)
+        span.set_status(Status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}"))
+        raise
+    finally:
+        span.end()
+
+
+def _chunks_in_span(
+    span: Span, open_stream: Callable[[], Iterator[chat_pb2.GetChatCompletionChunk]]
+) -> Iterator[chat_pb2.GetChatCompletionChunk]:
+    """Yields the chunks of a streaming call, with `span` current only while the call is opened and read."""
+    with use_span(span, end_on_exit=False, record_exception=False, set_status_on_exception=False):
+        stream = open_stream()
+    while True:
+        with use_span(span, end_on_exit=False, record_exception=False, set_status_on_exception=False):
+            chunk = next(stream, None)
+        if chunk is None:
+            return
+        yield chunk
 
 
 class Chat(BaseChat):
@@ -237,16 +272,11 @@ class Chat(BaseChat):
             "Once upon a time..." (full accumulated response)
         """
         first_chunk_received = False
-        with tracer.start_as_current_span(
-            name=f"chat.stream {self._proto.model}",
-            kind=SpanKind.CLIENT,
-            attributes=self._make_span_request_attributes(),
-        ) as span:
+        with _stream_span(f"chat.stream {self._proto.model}", self._make_span_request_attributes()) as span:
             index = None if self._uses_server_side_tools() else 0
             response = Response(chat_pb2.GetChatCompletionResponse(outputs=[chat_pb2.CompletionOutput()]), index)
-            stream = self._stub.GetCompletionChunk(self._make_request(1))
 
-            for chunk in stream:
+            for chunk in _chunks_in_span(span, lambda: self._stub.GetCompletionChunk(self._make_request(1))):
                 if not first_chunk_received:
                     span.set_attribute(
                         "gen_ai.completion.start_time", datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -300,13 +330,8 @@ class Chat(BaseChat):
         responses = [Response(proto, i) for i in range(n)]
         first_chunk_received = False
 
-        with tracer.start_as_current_span(
-            name=f"chat.stream_batch {self._proto.model}",
-            kind=SpanKind.CLIENT,
-            attributes=self._make_span_request_attributes(),
-        ) as span:
-            stream = self._stub.GetCompletionChunk(self._make_request(n))
-            for chunk in stream:
+        with _stream_span(f"chat.stream_batch {self._proto.model}", self._make_span_request_attributes()) as span:
+            for chunk in _chunks_in_span(span, lambda: self._stub.GetCompletionChunk(self._make_request(n))):
                 if not first_chunk_received:
                     span.set_attribute(
                         "gen_ai.completion.start_time", datetime.datetime.now(datetime.timezone.utc).isoformat()
